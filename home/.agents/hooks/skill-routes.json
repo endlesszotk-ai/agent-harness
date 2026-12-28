@@ -1,0 +1,155 @@
+{
+  "_comment": "Universal Antigravity + multi-agent skill harness routes in /root/.agents/. Works across every project under /root. Portfolio-specific skills live in /root/freelance-web-portfolio/.agents/skills/. Every skill folder in /root/.agents/skills/ must appear exactly once across base, domain, conditional, or manual.",
+  "base": [
+    "guidelines"
+  ],
+  "base_when_checklist": [
+    "checklist"
+  ],
+  "domain": {
+    "checklist": {
+      "when": "updating or reading docs/PROJECT_CHECKLIST.md or Owner request register (O-xx)",
+      "patterns": [
+        "\\bchecklist\\b",
+        "project_checklist",
+        "\\bo-\\d+\\b",
+        "เช็กลิสต์",
+        "ความคืบหน้า"
+      ]
+    },
+    "qa": {
+      "when": "before opening/merging a PR or deploying: lint, typecheck, tests, build, CI, browser checks, final diff review, risk class",
+      "patterns": [
+        "\\bpr\\b",
+        "pull request",
+        "\\bmerge",
+        "\\bci\\b",
+        "\\blint",
+        "\\btypecheck",
+        "\\bbuild\\b",
+        "pre-merge",
+        "\\brelease",
+        "\\bdeploy",
+        "\\bvercel",
+        "\\bqa\\b",
+        "\\bverify",
+        "\\btests?\\b",
+        "\\bship\\b",
+        "เมิร์จ",
+        "ทดสอบ",
+        "ตรวจก่อน",
+        "เปิด pr",
+        "ดีพลอย",
+        "ขึ้นเว็บ"
+      ]
+    }
+  },
+  "gate": {
+    "paths": {
+      "qa": [
+        "\\.github/workflows/",
+        "package(-lock)?\\.json$"
+      ]
+    },
+    "commands": {
+      "qa": [
+        "\\bgh\\s+pr\\s+(create|merge|ready)\\b",
+        "\\bgit\\s+push\\b",
+        "\\bgh\\s+api\\b.*pulls/\\d+/merge",
+        "\\bvercel\\b.*(--prod\\b|\\bpromote\\b|\\balias\\b)"
+      ]
+    }
+  },
+  "conditional": {
+    "tdd": {
+      "when": "building a feature or fixing a bug test-first, or writing tests for pure logic",
+      "patterns": [
+        "\\btdd\\b",
+        "test-first",
+        "red-green",
+        "write tests first",
+        "เทสต์ก่อน"
+      ]
+    },
+    "diagnosing-bugs": {
+      "when": "something is broken, throwing, failing or slow and the cause is unknown",
+      "patterns": [
+        "\\bdebug",
+        "\\bdiagnos",
+        "\\bbugs?\\b",
+        "\\bbroken\\b",
+        "\\bthrowing\\b",
+        "\\bfailing\\b",
+        "\\blag\\b",
+        "บั๊ก",
+        "ไม่ทำงาน",
+        "พัง",
+        "ค้าง",
+        "กระตุก",
+        "หาสาเหตุ"
+      ]
+    },
+    "code-review": {
+      "when": "reviewing a branch or PR diff against repo standards and spec",
+      "patterns": [
+        "code review",
+        "review since",
+        "review (the |this )?(branch|pr|diff)",
+        "รีวิวโค้ด"
+      ]
+    },
+    "research": {
+      "when": "facts must be gathered from primary sources (licences, browser/framework specs, docs)",
+      "patterns": [
+        "\\bresearch",
+        "primary source",
+        "ค้นคว้า",
+        "หาข้อมูล"
+      ]
+    },
+    "grilling": {
+      "when": "stress-testing a plan or open decision by interview",
+      "patterns": [
+        "\\bgrill",
+        "stress-test",
+        "ซักถาม"
+      ]
+    },
+    "handoff": {
+      "when": "ending a session, resuming earlier work, or when context is tight",
+      "patterns": [
+        "\\bhandoff",
+        "hand off",
+        "context (is )?(full|tight)",
+        "\\bresume\\b",
+        "ส่งต่องาน",
+        "ทำงานต่อ",
+        "ทำต่อจาก"
+      ]
+    },
+    "git-guardrails-claude-code": {
+      "when": "installing or changing git safety hooks for Claude Code",
+      "patterns": [
+        "guardrails?",
+        "block (dangerous )?git",
+        "git safety"
+      ]
+    },
+    "scrutinize": {
+      "when": "asking for an outsider second opinion on whether a plan or change should exist and does what it claims",
+      "patterns": [
+        "\\bscrutinize",
+        "second opinion",
+        "sanity-check",
+        "\\baudit\\b",
+        "ตรวจแผน"
+      ]
+    }
+  },
+  "manual": [],
+  "budgets": {
+    "description_max_chars": 260,
+    "session_start_max_chars": 900,
+    "first_prompt_max_chars": 900
+  }
+}

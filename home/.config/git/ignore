@@ -1,0 +1,9 @@
+# Local agent harness: never add it to a project by accident (managed by /root/agent-kit).
+# Files a project already tracks are not affected. To add one on purpose: git add -f <file>
+/.claude/
+/.agents/
+/.gemini/
+/CLAUDE.md
+/AGENTS.md
+/GEMINI.md
+/PLAN.md

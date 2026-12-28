@@ -1,0 +1,58 @@
+{
+  "universal-skill-harness": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash /root/.agents/hooks/skill-harness.sh session-start",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bash /root/.agents/hooks/skill-harness.sh pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash /root/.agents/hooks/skill-harness.sh pre-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash /root/.agents/hooks/skill-harness.sh post-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "block-github-merge": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|.*merge_pull_request.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /root/.agents/hooks/block-github-merge.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

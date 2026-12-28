@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Versioned copy of the shared agent harness.
+
+  kit save [message]     copy the live files into this repo and commit
+  kit diff               list files that differ between repo and machine
+  kit install [--force]  restore onto this machine (differing files are kept unless --force)
+  kit export DIR [--with-scrutinize]
+                         copy skills and the PLAN template into a project (never overwrites)
+  kit clone URL [DIR]    git clone without the project's hooks, settings and skills that
+                         share a name with ours; its rules and own skills are kept
+  kit detach DIR         same for an existing clone (refuses if those files are modified)
+  kit attach DIR         bring the project's harness files back
+  kit agy [on|off]       switch for the whole machine. on: agy scans and writes code; off: scanner and
+                         coder do it. No argument: show the state. Claude runs it only when the user asks
+  kit takeover DIR       user only: let Claude or coder edit code in DIR for 2 hours without agy
+
+Paths assume the harness lives in /root (several files refer to it).
+"""
+import filecmp
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parent
+STORE = KIT / "home"
+HOME = Path.home()
+TRACKED = [
+    "AGENTS.md", "CLAUDE.md", ".tmux.conf", ".agents/hooks.json", ".agents/hooks", ".agents/skills", ".agents/templates",
+    ".local/bin/agy-run", ".local/bin/ai-monitor.py", ".local/bin/claude-statusline.py",
+    ".local/bin/agy-statusline.py", ".gemini/config/hooks.json", ".config/git/ignore", ".claude/agents",
+]
+GUARD = {"matcher": "Bash", "hooks": [{"type": "command", "timeout": 10, "command":
+         "bash /root/.agents/skills/git-guardrails-claude-code/scripts/block-dangerous-git.sh"}]}
+
+TIER = "/root/.agents/hooks/tier_harness.py"
+
+
+def tier_hook(mode, timeout, matcher=None):
+    entry = {"hooks": [{"type": "command", "command": f"python3 -I -S {TIER} {mode}", "timeout": timeout}]}
+    return {"matcher": matcher, **entry} if matcher else entry
+
+
+TIER_HOOKS = {
+    "PreToolUse": tier_hook("pre-tool", 15, "*"),
+    "PostToolUse": tier_hook("post-tool", 15, "Read|Grep|Edit|Write|MultiEdit|NotebookEdit|Bash|Agent|Task"),
+    "SubagentStart": tier_hook("subagent-start", 15),
+    "SubagentStop": tier_hook("subagent-stop", 600),
+    "Stop": tier_hook("stop", 600),
+}
+# Project hooks and settings: this machine's own are used instead.
+PROJECT_HOOKS = [".claude/hooks/", ".claude/settings.json", ".claude/settings.local.json", ".agents/hooks/",
+                 ".agents/hooks.json", ".gemini/settings.json", ".gemini/hooks/", ".gemini/config/hooks.json"]
+
+
+def files(base):
+    """Relative paths of every tracked file under base."""
+    found = []
+    for item in TRACKED:
+        path = base / item
+        group = path.rglob("*") if path.is_dir() else [path]
+        found += [p.relative_to(base) for p in group
+                  if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"]
+    return sorted(found)
+
+
+def differs(a, b):
+    return not (a.is_file() and b.is_file() and filecmp.cmp(a, b, shallow=False))
+
+
+def copy(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+
+
+def save(message):
+    if not files(HOME):
+        sys.exit("nothing to save on this machine")
+    shutil.rmtree(STORE, ignore_errors=True)  # so deletions are recorded too
+    for name in files(HOME):
+        copy(HOME / name, STORE / name)
+    subprocess.run(["git", "add", "-A"], cwd=KIT, check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=KIT).returncode:
+        subprocess.run(["git", "commit", "-qm", message], cwd=KIT, check=True)
+        print("committed")
+    else:
+        print("no changes")
+
+
+def diff():
+    for name in sorted(set(files(HOME)) | set(files(STORE))):
+        if differs(HOME / name, STORE / name):
+            print(name)
+
+
+def install(force):
+    for name in files(STORE):
+        source, target = STORE / name, HOME / name
+        if target.exists() and differs(source, target):
+            if not force:
+                print(f"kept (differs): {target}")
+                continue
+            copy(target, HOME / ".agent-kit-backup" / time.strftime("%Y%m%d-%H%M%S") / name)
+        copy(source, target)
+    links = HOME / ".claude" / "skills"
+    links.mkdir(parents=True, exist_ok=True)
+    for skill in (HOME / ".agents" / "skills").iterdir():
+        link = links / skill.name
+        if skill.is_dir() and skill.name != "code-review" and not link.exists():
+            link.symlink_to(skill)
+    agy_skills = HOME / ".gemini" / "config" / "skills"
+    if not agy_skills.exists():
+        agy_skills.parent.mkdir(parents=True, exist_ok=True)
+        agy_skills.symlink_to(HOME / ".agents" / "skills")
+    settings = HOME / ".claude" / "settings.json"
+    config = json.loads(settings.read_text()) if settings.exists() else {}
+    before = json.dumps(config)
+    hooks = config.setdefault("hooks", {})
+    hooks["PreToolUse"] = [h for h in hooks.get("PreToolUse", []) if "require-agy" not in json.dumps(h)]
+    if "block-dangerous-git" not in json.dumps(hooks):
+        hooks["PreToolUse"].append(GUARD)
+    for event, entry in TIER_HOOKS.items():
+        if TIER not in json.dumps(hooks.get(event, [])):
+            hooks.setdefault(event, []).append(entry)
+        for group in hooks[event]:  # an older install may listen to fewer tools
+            if "matcher" in entry and TIER in json.dumps(group):
+                group["matcher"] = entry["matcher"]
+    if json.dumps(config) != before:
+        settings.write_text(json.dumps(config, indent=2))
+    print("installed")
+
+
+def export(target, with_scrutinize):
+    project = Path(target).resolve()
+    if not project.is_dir():
+        sys.exit(f"no such directory: {project}")
+    skills = STORE / ".agents" / "skills"
+    pairs = [(STORE / ".agents/templates/PLAN.md", project / ".agents/templates/PLAN.md")]
+    for source in skills.rglob("*"):
+        relative = source.relative_to(skills)
+        if source.is_file() and (with_scrutinize or relative.parts[0] != "scrutinize"):
+            pairs.append((source, project / ".claude/skills" / relative))
+    added = 0
+    for source, destination in pairs:
+        if destination.exists():
+            continue
+        copy(source, destination)
+        added += 1
+    print(f"added {added} files, kept {len(pairs) - added} existing (nothing committed)")
+    if with_scrutinize:
+        print("note: scrutinize has no licence file; do not publish it in a public repository")
+
+
+def git(project, *argv):
+    done = subprocess.run(["git", "-C", str(project), *argv], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(done.stderr.strip() or f"git {argv[0]} failed")
+    return done.stdout
+
+
+def repo_root(target):
+    return Path(git(target, "rev-parse", "--show-toplevel").strip()).resolve()
+
+
+def left_out():
+    skills = sorted(p.name for p in (HOME / ".agents" / "skills").iterdir() if p.is_dir())
+    return PROJECT_HOOKS + [f"{root}/skills/{name}/" for name in skills for root in (".claude", ".agents")]
+
+
+def sparse(project):
+    git(project, "sparse-checkout", "set", "--no-cone", "/*", *["!/" + path for path in left_out()])
+
+
+def detach(target):
+    """Leave project hooks and duplicate skills out of the working tree; the repo itself is untouched."""
+    project = repo_root(target)
+    paths = [path.rstrip("/") for path in left_out()]
+    changed = git(project, "status", "--porcelain", "--untracked-files=no", "--", *paths)
+    if changed:
+        sys.exit("these files are modified, nothing done:\n" + changed.rstrip())
+    skipped = git(project, "ls-files", "--", *paths).splitlines()
+    sparse(project)
+    print(f"left out {len(skipped)} files of {project} (undo: kit attach)")
+    for path in paths:
+        if (project / path).exists():
+            print(f"  still there, not tracked by git: {path}")
+
+
+def clone(url, target):
+    target = target or url.rstrip("/").removesuffix(".git").replace(":", "/").rsplit("/", 1)[-1]
+    if subprocess.run(["git", "clone", "--no-checkout", "--", url, target]).returncode:
+        sys.exit(1)
+    if subprocess.run(["git", "-C", target, "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode:
+        print("empty repository, nothing to leave out")
+        return
+    sparse(target)
+    git(target, "checkout")
+    detach(target)
+
+
+def takeover(target):
+    project = repo_root(target)
+    marker = HOME / ".cache/agy-run/takeover" / hashlib.sha256(str(project).encode()).hexdigest()[:16]
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("user")
+    print(f"Claude may edit code in {project} for 2 hours")
+
+
+def agy_switch(state):
+    folder = HOME / ".cache/agy-run"
+    off = folder / "off"
+    if state == "off":
+        folder.mkdir(parents=True, exist_ok=True)
+        off.touch()
+    elif state == "on":
+        off.unlink(missing_ok=True)
+        for marker in (folder / "takeover").glob("*"):  # "agy was unavailable" no longer holds
+            if marker.read_text().strip() == "5":
+                marker.unlink()
+    elif state:
+        sys.exit("use: kit agy [on|off]")
+    print("agy: off (scanner scans, coder writes)" if off.exists() else "agy: on (agy scans and writes code)")
+
+
+command, rest = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+if command == "save":
+    save(" ".join(rest) or f"kit: save {time.strftime('%Y-%m-%d %H:%M')}")
+elif command == "diff":
+    diff()
+elif command == "install":
+    install("--force" in rest)
+elif command == "export" and rest:
+    export(rest[0], "--with-scrutinize" in rest)
+elif command == "clone" and rest:
+    clone(rest[0], rest[1] if len(rest) > 1 else None)
+elif command == "detach" and rest:
+    detach(rest[0])
+elif command == "attach" and rest:
+    git(repo_root(rest[0]), "sparse-checkout", "disable")
+    print("project harness files restored")
+elif command == "agy":
+    agy_switch(rest[0] if rest else "")
+elif command == "takeover" and rest:
+    takeover(rest[0])
+else:
+    sys.exit(__doc__)

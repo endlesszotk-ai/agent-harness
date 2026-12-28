@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""Headless agy wrapper for delegated work.
+
+Usage: agy-run [-C DIR] [--plan FILE] [-c CONVERSATION_ID] [BRIEF_FILE] [extra agy args...]
+       agy-run --scan [-C DIR] BRIEF_FILE     read-only: agy finds and reports, PLAN.md is ignored,
+                                              any file changed meanwhile gives exit 3
+`kit agy off` switches agy off for the whole machine: every run then ends with exit 5.
+
+With DIR/PLAN.md (or --plan): enforces "## Scope lock", runs the "## Verify" bash
+block after agy, rejects newly added check-silencing code, and sends failures back
+for at most 2 fix rounds (stops early if the same failure repeats).
+Works inside the agy window already open in tmux when it is idle (a new chat is started there, so the
+user can watch, approve or press Esc); otherwise headless with a live log pane. AGY_RUN_TUI=0: always headless.
+"## Skills" lists extra SKILL.md files agy must read ("guidelines" is always sent).
+Exit: 0 ok, 1 agy reported a problem with the task, 2 bad input, 3 out of scope,
+4 verify still failing, 5 agy unavailable (missing, quota, login, network, crash, or silent
+for AGY_RUN_IDLE seconds, default 600).
+"""
+import argparse
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+CACHE = Path.home() / ".cache" / "agy-statusline"
+STATE = CACHE / "state.json"
+SETTINGS = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+DEFAULT_WINDOW = 1_048_576
+FIX_ROUNDS = 2
+IDLE = float(os.environ.get("AGY_RUN_IDLE") or 600)
+LIVE = Path.home() / ".cache" / "agy-run" / "live.log"
+TERMUX = "/data/data/com.termux/files/usr"
+ROOTFS = TERMUX + "/var/lib/proot-distro/containers/ubuntu/rootfs"
+NO_SHELL = (
+    "\n\nRule: do not run shell commands (they are denied or stop the run). "
+    "Read and edit files only; the caller runs all verification. Never open secret files (.env*, keys, "
+    "credentials). Reply with at most 10 lines: the first is 'STATUS: DONE', 'STATUS: PARTIAL', "
+    "'STATUS: BLOCKED' or 'STATUS: NEEDS_DECISION', then files changed and anything left undone. "
+    "If the task needs a file outside the allowed list, a new dependency or a design choice, stop and report it."
+)
+SCAN_RULES = (
+    "\n\nRule: this is a read-only scan. Never create, edit, move or delete files and do not run shell commands "
+    "(they are denied or stop the run); use your file reading and search tools. Never open secret files (.env*, "
+    "keys, credentials). Skip node_modules, .next, dist, build and .git unless asked. Never guess: say what you "
+    "could not check. Reply with at most 40 lines, no file dumps: the first is 'STATUS: DONE', 'STATUS: PARTIAL' "
+    "or 'STATUS: BLOCKED', then findings as path:line | symbol | one line, then 'Gaps:' with what you skipped."
+)
+OFF = Path.home() / ".cache" / "agy-run" / "off"  # written by `kit agy off`, also read by tier_harness.py
+BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+PLAN_RULES = (
+    "Carry out the plan in {plan} exactly. Follow DESIGN.md in this project if it exists. "
+    "Change only files listed under 'Scope lock'. Never edit the plan's Scope lock or Verify sections. "
+    "Do not borrow rules or patterns from other projects. Read this project's CLAUDE.md / AGENTS.md if present."
+)
+CHEATS = {
+    r"\bas unknown as\b|@ts-ignore|@ts-expect-error|eslint-disable|catch\s*(\([^)]*\))?\s*\{\s*\}": (".ts", ".tsx", ".js", ".jsx", ".mjs"),
+    r":\s*any\b|\bas any\b": (".ts", ".tsx"),
+    r"#\s*(noqa|type:\s*ignore)": (".py",),
+}
+
+
+class BadInput(Exception):
+    pass
+
+
+def load(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(conv, model, used, out, status):
+    state = load(STATE)
+    window = (state.get("context_window") or {}).get("context_window_size") or DEFAULT_WINDOW
+    pct = used / window * 100
+    state.update(
+        conversation_id=conv,
+        session_id=conv,
+        model={"id": model, "display_name": model},
+        agent_state=status,
+        context_window={
+            "total_input_tokens": used,
+            "total_output_tokens": out,
+            "context_window_size": window,
+            "used_percentage": pct,
+            "remaining_percentage": 100 - pct,
+        },
+    )
+    fd, tmp = tempfile.mkstemp(dir=CACHE, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, STATE)
+
+
+def live(text):
+    """Progress for the watching pane only; never printed back to the caller."""
+    try:
+        with LIVE.open("a", encoding="utf-8") as fh:  # drop control chars: no terminal escapes
+            fh.write(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text))
+    except OSError:
+        pass
+
+
+def open_live_pane():
+    """Tail LIVE in a tmux pane next to agy, once. AGY_RUN_PANE=0 disables."""
+    LIVE.parent.mkdir(parents=True, exist_ok=True)
+    if not LIVE.exists() or LIVE.stat().st_size > 1_000_000:
+        LIVE.write_text("")
+    if os.environ.get("AGY_RUN_PANE") == "0":
+        return
+    for sock in glob.glob(TERMUX + "/var/run/tmux-*/default"):
+        def tmux(*argv):
+            return subprocess.run([TERMUX + "/bin/tmux", "-S", sock, *argv],
+                                  capture_output=True, text=True, timeout=10)
+        try:
+            listed = tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_current_command}|#{@agy_live}")
+            panes = [line.split("|") for line in listed.stdout.splitlines()]
+            if any(p[2] == "1" for p in panes):
+                return
+            target = next((p[0] for name in ("agy", "claude") for p in panes if p[1] == name), None)
+            if target:
+                new = tmux("split-window", "-d", "-v", "-l", "45%", "-t", target, "-P", "-F", "#{pane_id}",
+                           f"{TERMUX}/bin/tail -n 100 -F {ROOTFS}{LIVE}")
+                if new.returncode == 0:
+                    tmux("set-option", "-p", "-t", new.stdout.strip(), "@agy_live", "1")
+                    return
+        except (OSError, subprocess.SubprocessError, IndexError):
+            continue
+
+
+class Tui:
+    """The agy window the user has open in tmux. Progress is read from agy's own transcript file."""
+
+    def __init__(self, sock, pane):
+        self.sock, self.pane, self.started = sock, pane, False
+
+    def tmux(self, *argv, data=None):
+        return subprocess.run([TERMUX + "/bin/tmux", "-u", "-S", self.sock, *argv],
+                              input=data, capture_output=True, text=True, errors="replace", timeout=10).stdout
+
+    def screen(self):
+        return [l.rstrip() for l in self.tmux("capture-pane", "-p", "-t", self.pane).splitlines() if l.strip()]
+
+    def idle(self):
+        """Empty input box, nothing running, plain chat view."""
+        lines = self.screen()
+        rules = [i for i, l in enumerate(lines) if re.fullmatch("─{20,}", l.strip())]
+        if len(rules) < 2 or any("alt+]" in l for l in lines):  # "alt+]" is shown only in Agent View
+            return False
+        box = [l.strip() for l in lines[rules[-2] + 1:rules[-1]]]
+        return box == [">"] and not any(re.match(r"\s*[\u2801-\u28ff] ", l) for l in lines[max(0, rules[-2] - 8):rules[-2]])
+
+    def wait_idle(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.idle():
+                return True
+            time.sleep(0.5)
+        return False
+
+    def send(self, prompt):
+        if self.tmux("display-message", "-p", "-t", self.pane, "#{pane_in_mode}").strip() == "1":
+            self.tmux("send-keys", "-t", self.pane, "-X", "cancel")
+        if not self.wait_idle(20):
+            return False
+        if not self.started:
+            self.tmux("send-keys", "-t", self.pane, "-l", "/new")
+            time.sleep(1)
+            self.tmux("send-keys", "-t", self.pane, "Enter")
+            time.sleep(1)
+            if not self.wait_idle(15):
+                return False
+            self.started = True
+        self.tmux("load-buffer", "-b", "agy-run", "-", data=prompt)
+        self.tmux("paste-buffer", "-p", "-d", "-b", "agy-run", "-t", self.pane)
+        time.sleep(1)
+        self.tmux("send-keys", "-t", self.pane, "Enter")
+        return True
+
+
+def find_tui():
+    if os.environ.get("AGY_RUN_TUI") == "0":
+        return None
+    socks = [os.environ["AGY_RUN_SOCK"]] if os.environ.get("AGY_RUN_SOCK") else glob.glob(TERMUX + "/var/run/tmux-*/default")
+    for sock in socks:
+        try:
+            listed = Tui(sock, "").tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_current_command}")
+            for pane, _, command in (l.partition("|") for l in listed.splitlines()):
+                if command == "agy" and Tui(sock, pane).idle():
+                    return Tui(sock, pane)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def read_steps(token, since, path):
+    """(transcript path, steps after the message holding token)."""
+    paths = [path] if path else BRAIN.glob("*/.system_generated/logs/transcript.jsonl")
+    for item in paths:
+        try:
+            if item.stat().st_mtime < since:
+                continue
+            text = item.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if token not in text:
+            continue
+        steps, found = [], False
+        for line in text.splitlines():
+            try:
+                step = json.loads(line)
+            except ValueError:  # last line still being written
+                continue
+            if step.get("type") == "USER_INPUT" and token in str(step.get("content")):
+                steps, found = [], True
+            elif found and step.get("type") != "SYSTEM_MESSAGE":
+                steps.append(step)
+        return item, steps
+    return path, []
+
+
+def run_tui(prompt, args, model, totals):
+    """Same results as run_agy, in the user's own agy window."""
+    tui, since = totals["tui"], time.time() - 5
+    token = f"[agy-run {os.getpid()}-{time.time_ns() % 10**9}]"
+    prompt = f"{token} Project directory: {args.cwd} (use absolute paths).\n{prompt}{totals['rules']}"
+    if not tui.send(prompt):
+        totals["stopped"] = True
+        print("--- STOPPED: the agy window is in use; ask the user before running again")
+        return 1
+    path, seen, changed, quiet, steps = None, 0, time.monotonic(), 0, []
+    while True:
+        time.sleep(1)
+        path, steps = read_steps(token, since, path)
+        now = time.monotonic()
+        if len(steps) != seen:
+            seen, changed, quiet = len(steps), now, 0
+            used = next((s.get("input_tokens", 0) + s.get("cache_read_tokens", 0)
+                         for s in reversed(steps) if s.get("input_tokens")), 0)
+            totals["used"] = used or totals["used"]
+            if path:
+                totals["conv"], totals["log"] = path.parents[2].name, path
+        last = steps[-1] if steps else {}
+        ending = last.get("status") == "CANCELED" or (last.get("type") == "PLANNER_RESPONSE" and not last.get("tool_calls"))
+        if not ending and int(now - changed) % 5:  # each screen check starts a process, so look less often
+            continue
+        quiet = quiet + 1 if tui.idle() else 0
+        final = last.get("type") == "PLANNER_RESPONSE" and last.get("status") == "DONE" and not last.get("tool_calls")
+        if quiet >= 2 and final:
+            break
+        if quiet >= 5 and (last.get("status") == "CANCELED" or
+                           any("Interrupted ·" in l for l in tui.screen()[-7:])):  # Esc before the first step is logged
+            totals["stopped"] = True
+            print("--- STOPPED: the user interrupted agy or refused a command; ask the user what to do next")
+            return 1
+        if quiet >= (30 if ending else 6) or now - changed > IDLE:
+            tail = " | ".join(l.strip()[:120] for l in tui.screen()[-14:-3])
+            if not quiet:
+                tui.tmux("send-keys", "-t", tui.pane, "Escape")
+                if "Requesting permission" in tail:
+                    totals["stopped"] = True
+                    print("--- STOPPED: agy waited too long for the user to approve a command")
+                    return 1
+            print(f"--- AGY UNAVAILABLE: no answer in the agy window: {tail[:600]}")
+            return 5
+    response = str(last.get("content") or "")
+    totals["out"] += sum(s.get("output_tokens") or 0 for s in steps)
+    lines = [l for l in response.splitlines() if l.strip()]
+    print("\n".join(l[:200] for l in lines[:totals["show"]]) or "(agy gave no response)")
+    print("--- agy window: finished")
+    return 0 if response and not re.search(r"STATUS:\W*(BLOCKED|NEEDS_DECISION)", response) else 1
+
+
+def section(text, title):
+    """Lines under '## title' up to the next '## ' heading outside a code fence."""
+    found, inside, fenced = [], False, False
+    for line in text.splitlines():
+        if line.startswith("```"):
+            fenced = not fenced
+        if not fenced and line.startswith("## "):
+            inside = line[3:].strip().lower().startswith(title.lower())
+            continue
+        if inside:
+            found.append(line)
+    return found
+
+
+def parse_plan(text):
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    scope = []
+    for line in section(text, "Scope lock"):
+        match = re.match(r"\s*[-*]\s+(?:\[.\]\s+)?(.+?)\s*$", line)
+        if match:
+            item = match.group(1).strip("`")
+            scope.append(item[2:] if item.startswith("./") else item)
+    if not scope or any(s.startswith("<") for s in scope):
+        raise BadInput("'## Scope lock' needs at least one real '- path' line")
+
+    commands, blocks, state = [], 0, None
+    for line in section(text, "Verify"):
+        stripped = line.strip()
+        if state is None:
+            if stripped == "```bash":
+                state, blocks = "in", blocks + 1
+            elif stripped:
+                raise BadInput(f"'## Verify' may hold only one ```bash block, found: {stripped[:60]}")
+        elif stripped == "```":
+            state = None
+        elif stripped and not stripped.startswith("#"):
+            if stripped.endswith("\\") or re.fullmatch(r"<.*>", stripped):
+                raise BadInput(f"bad Verify line (one complete command per line): {stripped[:60]}")
+            commands.append(stripped)
+    if blocks != 1 or state is not None or not commands:
+        raise BadInput("'## Verify' needs exactly one closed ```bash block with at least one command")
+    return scope, commands
+
+
+def find_skills(text, cwd):
+    """guidelines + '## Skills' entries, project copies first."""
+    names = ["guidelines"]
+    for line in section(re.sub(r"<!--.*?-->", "", text, flags=re.S), "Skills"):
+        match = re.match(r"\s*[-*]\s+`?([A-Za-z0-9_-]+)`?", line)
+        if match and match.group(1) not in names:
+            names.append(match.group(1))
+    roots = [cwd / ".claude" / "skills", cwd / ".agents" / "skills", Path.home() / ".agents" / "skills"]
+    paths = []
+    for name in names:
+        found = next((r / name / "SKILL.md" for r in roots if (r / name / "SKILL.md").is_file()), None)
+        if not found:
+            raise BadInput(f"skill not found: {name}")
+        paths.append(str(found))
+    return paths
+
+
+def git(cwd, *argv):
+    return subprocess.run(["git", "-c", "core.quotepath=off", *argv], cwd=cwd,
+                          capture_output=True, text=True, errors="replace")
+
+
+def cheat_count(name, data):
+    text = (data or b"").decode(errors="replace")
+    return sum(len(re.findall(p, text)) for p, suffixes in CHEATS.items() if name.endswith(suffixes))
+
+
+class Repo:
+    def __init__(self, cwd, watched):
+        top = git(cwd, "rev-parse", "--show-toplevel")
+        self.ok = top.returncode == 0
+        self.cwd = cwd
+        if self.ok:
+            self.top = Path(top.stdout.strip())
+            self.prefix = git(cwd, "rev-parse", "--show-prefix").stdout.strip()
+            # plan/design may be git-ignored, so hash them regardless of status
+            self.watched = [self.prefix + os.path.relpath(p, cwd) for p in watched]
+
+    def snapshot(self):
+        """Dirty, untracked and watched files -> status + content hash."""
+        raw = git(self.cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames").stdout
+        files = {entry[3:]: entry[:2] for entry in raw.split("\0") if entry}
+        for name in self.watched:
+            files.setdefault(name, "--")
+        result = {}
+        for name, status in files.items():
+            path = self.top / name
+            try:
+                data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+                digest, cheats = hashlib.sha256(data).hexdigest(), cheat_count(name, data)
+            except OSError:
+                digest, cheats = None, 0
+            result[name] = (status, digest, cheats)
+        return result
+
+    def changed(self, before, after):
+        names = set()
+        for name in before.keys() | after.keys():
+            old, new = before.get(name), after.get(name)
+            if old != new and not (old is None and new[1] is None and new[0] == "--"):
+                names.add(name)
+        return names
+
+    def silenced(self, names, start):
+        """Files that gained check-silencing constructs since agy-run started."""
+        bad = []
+        for name in sorted(names):
+            try:
+                now = cheat_count(name, (self.top / name).read_bytes())
+            except OSError:
+                continue
+            if name in start:
+                base = start[name][2]
+            else:  # clean at start, so HEAD holds the original
+                head = subprocess.run(["git", "show", f"HEAD:{name}"], cwd=self.cwd, capture_output=True)
+                base = cheat_count(name, head.stdout) if head.returncode == 0 else 0
+            if now > base:
+                bad.append(f"{name}: +{now - base}")
+        return bad
+
+    def outside(self, names, scope):
+        bad = []
+        for name in sorted(names):
+            local = name[len(self.prefix):] if name.startswith(self.prefix) else None
+            allowed = local is not None and any(
+                local.startswith(s) if s.endswith("/") else (local == s or fnmatch.fnmatchcase(local, s))
+                for s in scope)
+            if not allowed:
+                bad.append(name)
+        return bad
+
+
+def run_agy(prompt, args, extra, model, totals):
+    """0 ok, 1 agy reported a problem, 5 agy unavailable."""
+    if totals["tui"]:
+        return run_tui(prompt, args, model, totals)
+    if "--dangerously-skip-permissions" not in extra:
+        prompt += totals["rules"]
+    cmd = ["agy", "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--no-server"]
+    if totals["conv"]:
+        cmd += ["--conversation", totals["conv"]]
+    cmd += extra
+    used, result = 0, None
+    with totals["log"].open("a", encoding="utf-8") as fh:
+        try:
+            proc = subprocess.Popen(cmd, cwd=args.cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+        except OSError as error:
+            print(f"--- AGY UNAVAILABLE: {error}")
+            return 5
+        seen, silent, noise = [time.monotonic()], threading.Event(), []
+
+        def watchdog():
+            while proc.poll() is None:
+                if time.monotonic() - seen[0] > IDLE:
+                    silent.set()
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    return
+                time.sleep(min(5, IDLE / 4))
+
+        threading.Thread(target=watchdog, daemon=True).start()
+        for line in proc.stdout:
+            seen[0] = time.monotonic()
+            if line.strip() and not line.startswith("{"):
+                noise = (noise + [line.strip()[:200]])[-3:]
+            fh.write(line)
+            fh.flush()
+            try:
+                event = json.loads(line)
+                body = event.get(event.get("event")) or {}
+            except (ValueError, AttributeError, TypeError):
+                continue
+            totals["conv"] = body.get("conversation_id") or totals["conv"]
+            usage = body.get("usage")
+            if body.get("text_delta"):
+                live(body["text_delta"])
+            if body.get("step_type") == "tool":
+                info = body.get("tool_info") or {}
+                params = info.get("parameters") or {}
+                what = str(params.get("Path") or params.get("CommandLine") or "")[:120]
+                if body.get("state") == "ACTIVE":
+                    live(f"\n> {body.get('tool_name')} {what}\n")
+                elif body.get("state") == "ERROR":
+                    live(f"x {(info.get('error') or {}).get('message', 'error')[:200]}\n")
+            if event.get("event") == "step_update" and usage:
+                used = usage.get("input_tokens", 0) + usage.get("cache_read_tokens", 0)
+                totals["used"] = used
+                totals["out"] += usage.get("output_tokens", 0)
+                save_state(totals["conv"], model, used, totals["out"], "working")
+            elif event.get("event") == "result":
+                result = body
+        code = proc.wait()
+    save_state(totals["conv"], model, totals["used"], totals["out"], "idle")
+
+    result = result or {}
+    response = result.get("response") or ""
+    lines = [l for l in response.splitlines() if l.strip()]
+    print("\n".join(l[:200] for l in lines[:totals["show"]]) or "(agy gave no response)")
+    denied = ",".join(a.get("action", "?") for a in result.get("denied_actions", []))
+    if denied:
+        print(f"--- DENIED: {denied}")
+    print(f"--- agy status={result.get('status', 'NO_RESULT')} exit={code}")
+    blocked = bool(re.search(r"STATUS:\W*(BLOCKED|NEEDS_DECISION)", response))
+    if silent.is_set() or code != 0 or result.get("status") != "SUCCESS":
+        why = f"no output for {IDLE:.0f}s" if silent.is_set() else " | ".join(noise) or str(result.get("error") or "")[:300]
+        print(f"--- AGY UNAVAILABLE: {why or 'no successful result'}")
+        return 5
+    return 0 if response and not blocked else 1
+
+
+def verify(commands, cwd, timeout):
+    failures = []
+    for command in commands:
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", command], cwd=cwd, stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                code = "timeout"
+            out.seek(max(0, out.seek(0, os.SEEK_END) - 20_000))
+            tail = out.read().decode(errors="replace").splitlines()
+        print(f"verify exit={code}: {command}")
+        live(f"\nverify exit={code}: {command[:120]}\n")
+        if code != 0:
+            failures.append((command, code, tail))
+    return failures
+
+
+def capped(text, limit=40):
+    lines = text.rstrip().splitlines()
+    if len(lines) > limit:
+        lines = lines[:limit] + [f"... {len(lines) - limit} more lines"]
+    return "\n".join(lines) or "(none)"
+
+
+def mark_takeover(repo, code):
+    """agy gave up (1/4/5): let coder (5) or Claude (1/4) edit this repo for a while. Read by tier_harness.py."""
+    marker = LIVE.parent / "takeover" / hashlib.sha256(str(repo.top.resolve()).encode()).hexdigest()[:16]
+    if code in (1, 4, 5):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(code))
+    else:
+        marker.unlink(missing_ok=True)
+
+
+def report(repo, args, totals, code):
+    # a user's stop hands nothing over; a scan says nothing about writing, except that agy is unavailable
+    if repo.ok and (code == 5 or not args.scan):
+        mark_takeover(repo, 0 if totals.get("stopped") else code)
+    if repo.ok:
+        print("--- git status --short\n" + capped(git(args.cwd, "status", "--short", "--untracked-files=all").stdout))
+        diff = git(args.cwd, "diff", "--stat", "HEAD")
+        if diff.returncode != 0:  # repository without commits
+            diff = git(args.cwd, "diff", "--stat")
+        print("--- git diff --stat\n" + capped(diff.stdout))
+    live(f"\n=== finished exit={code}\n")
+    print(f"--- exit={code} conversation={totals['conv']} context={totals['used']} log={totals['log']}")
+    return code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-C", dest="cwd", default=".", help="project directory agy works in")
+    parser.add_argument("-c", dest="conversation", help="resume this conversation")
+    parser.add_argument("--plan", help="plan file (default: DIR/PLAN.md if present)")
+    parser.add_argument("--scan", action="store_true", help="read-only task from BRIEF_FILE")
+    parser.add_argument("--verify-timeout", type=int, default=600, help="seconds per Verify command")
+    parser.add_argument("brief", nargs="?", help="file with the task brief or extra notes")
+    args, extra = parser.parse_known_args()
+    try:  # fewer workers for Verify: Android kills the session near 32 processes
+        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[-3:])
+    except OSError:
+        pass
+
+    if OFF.exists():
+        print("--- AGY UNAVAILABLE: switched off by the user (`kit agy on` turns it back on)")
+        return 5
+    cwd = Path(args.cwd).resolve()
+    args.cwd = str(cwd)
+    if args.scan:
+        plan = None
+    elif args.plan:
+        plan = Path(args.plan).resolve()
+    else:
+        plan = cwd / "PLAN.md" if (cwd / "PLAN.md").is_file() else None
+
+    # Scope and commands are read once, before agy can touch the plan.
+    scope, commands, prompt = None, [], ""
+    try:
+        if plan:
+            scope, commands = parse_plan(plan.read_text(encoding="utf-8"))
+            prompt = PLAN_RULES.format(plan=plan)
+            skills = find_skills(plan.read_text(encoding="utf-8"), cwd)
+            prompt += " Before editing, read these skill files: " + ", ".join(skills)
+        if args.brief:
+            prompt = f"{prompt}\n\n{Path(args.brief).read_text(encoding='utf-8')}".strip()
+        if not prompt:
+            raise BadInput("--scan needs a BRIEF_FILE" if args.scan else "need a BRIEF_FILE or a PLAN.md")
+        repo = Repo(args.cwd, [p for p in (plan, cwd / "DESIGN.md") if p])
+        if plan and not repo.ok:
+            raise BadInput("scope lock needs a git repository (git init first)")
+    except (BadInput, OSError) as error:
+        print(f"agy-run: {error}", file=sys.stderr)
+        return 2
+
+    model = load(SETTINGS).get("model") or "default"
+    if "--model" in extra[:-1]:
+        model = extra[extra.index("--model") + 1]
+    CACHE.mkdir(parents=True, exist_ok=True)
+    log = Path(tempfile.gettempdir()) / f"agy-run-{int(time.time())}-{os.getpid()}.jsonl"
+    totals = {"conv": args.conversation, "used": 0, "out": 0, "log": log,
+              "rules": SCAN_RULES if args.scan else NO_SHELL, "show": 45 if args.scan else 10,
+              "tui": None if extra or args.conversation else find_tui()}
+    print("--- running in the open agy window" if totals["tui"] else "--- running headless")
+    if not totals["tui"]:
+        open_live_pane()
+    live(f"\n\n######## {time.strftime('%H:%M:%S')} {cwd.name} | {model}\n")
+    touched, last = set(), None
+    start = repo.snapshot() if repo.ok else {}
+    for attempt in range(FIX_ROUNDS + 1):
+        print(f"=== round {attempt + 1}")
+        live(f"\n=== round {attempt + 1}\n")
+        before = repo.snapshot() if repo.ok else {}
+        failed = run_agy(prompt, args, extra, model, totals)
+        if repo.ok:
+            touched |= repo.changed(before, repo.snapshot())
+        outside = sorted(touched) if args.scan else repo.outside(touched, scope) if scope else []
+        if outside:  # before Verify: never execute code after an unexpected edit
+            print("--- OUT OF SCOPE (not reverted, Verify skipped)\n" + capped("\n".join(outside)))
+            return report(repo, args, totals, 3)
+        if failed:
+            return report(repo, args, totals, failed)
+        failures = verify(commands, args.cwd, args.verify_timeout)
+        silenced = repo.silenced(touched, start) if repo.ok else []
+        if silenced:
+            failures.append(("anti-cheat: remove newly added ignore/any/empty-catch", 1, silenced))
+        if not failures:
+            return report(repo, args, totals, 0)
+        signature = [(c, code, tail[-10:]) for c, code, tail in failures]
+        repeated, last = signature == last, signature
+        if attempt == FIX_ROUNDS or repeated or not totals["conv"]:
+            break
+        prompt = f"Plan: {plan}\nVerification failed. Fix the cause within the Scope lock; do not weaken tests or checks.\n" + "".join(
+            f"\n$ {c}\nexit={code}\n" + "\n".join(tail[-60:]) + "\n" for c, code, tail in failures)
+
+    for command, code, tail in failures:
+        print(f"--- FAILED exit={code}: {command}\n" + "\n".join(l[:200] for l in tail[-15:]))
+    print("--- CIRCUIT BREAKER: do not send this back to agy again")
+    return report(repo, args, totals, 4)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
