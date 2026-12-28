@@ -361,7 +361,7 @@ def mode_check(routes: dict) -> None:
         ("run_command", {"CommandLine": "git push -u origin HEAD"}, "qa"),
         ("run_command", {"CommandLine": "gh pr create --fill"}, "qa"),
         ("run_command", {"CommandLine": "npx vercel deploy --prod"}, "qa"),
-        ("edit_file", {"Path": "/root/Line-direct-order/.github/workflows/ci.yml"}, "qa"),
+        ("edit_file", {"Path": "/root/example-project/.github/workflows/ci.yml"}, "qa"),
     ]
     for tool, args, want in cases:
         got = required_for_tool(routes, tool, args)

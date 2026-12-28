@@ -4,8 +4,7 @@
   kit save [message]     copy the live files into this repo and commit
   kit diff               list files that differ between repo and machine
   kit install [--force]  restore onto this machine (differing files are kept unless --force)
-  kit export DIR [--with-scrutinize]
-                         copy skills and the PLAN template into a project (never overwrites)
+  kit export DIR         copy skills and the PLAN template into a project (never overwrites)
   kit clone URL [DIR]    git clone without the project's hooks, settings and skills that
                          share a name with ours; its rules and own skills are kept
   kit detach DIR         same for an existing clone (refuses if those files are modified)
@@ -133,7 +132,7 @@ def install(force):
     print("installed")
 
 
-def export(target, with_scrutinize):
+def export(target):
     project = Path(target).resolve()
     if not project.is_dir():
         sys.exit(f"no such directory: {project}")
@@ -141,7 +140,7 @@ def export(target, with_scrutinize):
     pairs = [(STORE / ".agents/templates/PLAN.md", project / ".agents/templates/PLAN.md")]
     for source in skills.rglob("*"):
         relative = source.relative_to(skills)
-        if source.is_file() and (with_scrutinize or relative.parts[0] != "scrutinize"):
+        if source.is_file():
             pairs.append((source, project / ".claude/skills" / relative))
     added = 0
     for source, destination in pairs:
@@ -150,8 +149,6 @@ def export(target, with_scrutinize):
         copy(source, destination)
         added += 1
     print(f"added {added} files, kept {len(pairs) - added} existing (nothing committed)")
-    if with_scrutinize:
-        print("note: scrutinize has no licence file; do not publish it in a public repository")
 
 
 def git(project, *argv):
@@ -233,7 +230,7 @@ elif command == "diff":
 elif command == "install":
     install("--force" in rest)
 elif command == "export" and rest:
-    export(rest[0], "--with-scrutinize" in rest)
+    export(rest[0])
 elif command == "clone" and rest:
     clone(rest[0], rest[1] if len(rest) > 1 else None)
 elif command == "detach" and rest:

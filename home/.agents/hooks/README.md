@@ -1,6 +1,6 @@
 # Universal Skill Harness (`/root/.agents/`)
 
-Adapted from `freelance-web-portfolio/.claude/` for **Antigravity** and **any agent / project** under `/root`.
+Adapted from `example-project/.claude/` for **Antigravity** and **any agent / project** under `/root`.
 
 ## How it works
 - **Skills** live in `/root/.agents/skills/`.
@@ -12,7 +12,7 @@ Adapted from `freelance-web-portfolio/.claude/` for **Antigravity** and **any ag
 - **Routes** live in `/root/.agents/hooks/skill-routes.json`.
 
 ## Claude Code: agy first, then 3 tiers
-`tier_harness.py` (registered in `/root/.claude/settings.json` by `kit install`) keeps project code with agy, and lets `coder` take over when `agy-run` exits 5. Agents: `/root/.claude/agents/{coder,scanner}.md`. Adapted from the Line-direct-order harness; rules are in `/root/CLAUDE.md`.
+`tier_harness.py` (registered in `/root/.claude/settings.json` by `kit install`) keeps project code with agy, and lets `coder` take over when `agy-run` exits 5. Agents: `/root/.claude/agents/{coder,scanner}.md`. Adapted from a project-level harness; rules are in `/root/CLAUDE.md`.
 
 ## Validate
 ```bash

@@ -13,7 +13,7 @@ Modes (called from ~/.claude/settings.json, payload JSON on stdin):
   stop           main session finished with unchecked code: run the project's checks
 Context limit (pre-tool and stop, main session only): at 250k tokens only the handoff may still be done.
 
-Adapted 2026-12-26 from endlesszotk-ai/Line-direct-order .claude/hooks/tier_harness.py (0759679).
+Adapted 2026-12-26 from a project-level .claude/hooks/tier_harness.py.
 Differences: the repo is found from the edited file, "Opus guard" became the agy guard, PLAN.md
 gives scope and checks, no Fast Mode. A crash never blocks work (fail-open, stderr line).
 """

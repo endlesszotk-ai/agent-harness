@@ -4,7 +4,7 @@ description: Install a Claude Code hook that blocks destructive git commands (fo
 disable-model-invocation: true
 ---
 
-> **Repository note (Freelance Web Portfolio).** Added from mattpocock/skills (MIT) and changed; see `../THIRD_PARTY.md`. Pull requests need task branches pushed, so plain `git push` stays allowed here. The copied script blocks only force pushes, `reset --hard`, `clean -f`, `branch -D`, `checkout .` and `restore .`. It is not registered in `.claude/settings.json`; running this skill is what installs it.
+> **Repository note.** Added from mattpocock/skills (MIT) and changed; see `../THIRD_PARTY.md`. Pull requests need task branches pushed, so plain `git push` stays allowed here. The copied script blocks only force pushes, `reset --hard`, `clean -f`, `branch -D`, `checkout .` and `restore .`. It is not registered in `.claude/settings.json`; running this skill is what installs it.
 
 # Setup Git Guardrails
 

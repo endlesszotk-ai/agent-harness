@@ -18,10 +18,6 @@ Source: https://github.com/mattpocock/skills (`skills/` folder), commit `fe3b143
 
 In every copied skill the frontmatter `description` was shortened (to save context on every session); the skill bodies are as stated in the table. The tests and mocking examples in `tdd/` are upstream's generic TypeScript examples (checkout, payment client); they illustrate test style only and describe no feature of this site.
 
-## scrutinize (from thananon/9arm-skills)
-
-Source: https://github.com/thananon/9arm-skills (`skills/engineering/scrutinize`), commit `a1fc303b274ed06c32d405ba5a6db00ded6e5663`, taken from the Owner's portfolio repository (`db253da`). The upstream repository has no licence file, so the MIT license below does not cover it. On 2026-12-25 the Owner said they have permission and asked for it to be added to this shared harness. That was relayed in chat, not seen in writing by the agent. It covers this one skill only.
-
 ## Not copied
 
 - Upstream skills built around an issue tracker (`to-spec`, `to-tickets`, `implement`, `triage`, `wayfinder`, `setup-matt-pocock-skills`), `pr` (competes with the `portfolio-qa` PR rules), `domain-modeling` (would duplicate the docs listed in `CLAUDE.md`), `codebase-design` / `improve-codebase-architecture` (push restructuring, against the surgical-changes rule), and the rest of upstream's unrelated skills.

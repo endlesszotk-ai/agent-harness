@@ -1,5 +1,5 @@
 {
-  "_comment": "Universal Antigravity + multi-agent skill harness routes in /root/.agents/. Works across every project under /root. Portfolio-specific skills live in /root/freelance-web-portfolio/.agents/skills/. Every skill folder in /root/.agents/skills/ must appear exactly once across base, domain, conditional, or manual.",
+  "_comment": "Universal Antigravity + multi-agent skill harness routes in /root/.agents/. Works across every project under /root. Project-specific skills live in /root/example-project/.agents/skills/. Every skill folder in /root/.agents/skills/ must appear exactly once across base, domain, conditional, or manual.",
   "base": [
     "guidelines"
   ],
@@ -133,16 +133,6 @@
         "guardrails?",
         "block (dangerous )?git",
         "git safety"
-      ]
-    },
-    "scrutinize": {
-      "when": "asking for an outsider second opinion on whether a plan or change should exist and does what it claims",
-      "patterns": [
-        "\\bscrutinize",
-        "second opinion",
-        "sanity-check",
-        "\\baudit\\b",
-        "ตรวจแผน"
       ]
     }
   },

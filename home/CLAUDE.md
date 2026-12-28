@@ -25,7 +25,7 @@ Kept in English to save tokens. Reply to the user in Thai.
 ## Delegating
 - Put related changes in one `PLAN.md` and one `agy-run`; split only unrelated work.
 - Keep `## Verify` light, it reruns every fix round: `tsc --noEmit`, lint and tests on changed files only. No full build unless the change can break the build itself (config, dependencies, routing). Full lint, typecheck, test and build run once, before push/merge.
-1. Write `<project>/PLAN.md` from `/root/.agents/templates/PLAN.md` (no full code). Risky or multi-file work: check the plan with `scrutinize`, and again the final diff.
+1. Write `<project>/PLAN.md` from `/root/.agents/templates/PLAN.md` (no full code).
 2. `agy-run -C <project>` (extra notes: a brief file). It uses the idle agy window in tmux, else runs headless with a live pane.
 3. Exit codes: `0` ok; `1` agy failed or BLOCKED/NEEDS_DECISION; `2` bad PLAN.md/command; `3` edited outside scope lock; `4` Verify still failing; `5` agy unavailable (quota, login, network, hang).
 4. `STOPPED` = the user pressed stop, refused, or is using the window: stop and ask; do not continue yourself or switch to `coder`.
